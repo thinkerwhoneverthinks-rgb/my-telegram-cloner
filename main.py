@@ -4,8 +4,9 @@ import json
 import asyncio
 import logging
 import random
+import functools
 from datetime import datetime
-from telethon import TelegramClient, events, errors
+from telethon import TelegramClient, events, errors, utils
 from telethon.sessions import StringSession
 from telethon import functions
 
@@ -39,6 +40,7 @@ API_ID = int(API_ID_RAW)
 API_HASH = str(API_HASH)
 
 CONFIG_FILE = 'bot_config.json'
+CONTROL_CHAT_ENV = os.environ.get("CONTROL_CHAT")
 BRAIN_TAG = "#CLONER_BRAIN_STORAGE"
 
 # --- SAFETY & DELAY PARAMETERS ---
@@ -66,6 +68,7 @@ else:
 state = {
     "dest_link": None,
     "send_as_link": None,
+    "control_chat": CONTROL_CHAT_ENV or None,
     "is_running": False,
     "is_paused": False,
     "current_status": "Idle",
@@ -88,6 +91,7 @@ def get_serializable_state():
     return {
         "dest_link": state.get("dest_link"),
         "send_as_link": state.get("send_as_link"),
+        "control_chat": state.get("control_chat"),
         "is_running": state.get("is_running"),
         "is_paused": state.get("is_paused"),
         "current_status": state.get("current_status"),
@@ -118,6 +122,8 @@ def load_local_config():
                 data = json.load(f)
                 state["dest_link"] = data.get("dest_link")
                 state["send_as_link"] = data.get("send_as_link")
+                if "control_chat" in data and not state.get("control_chat"):
+                    state["control_chat"] = data.get("control_chat")
                 state["queue"] = data.get("queue", [])
                 state["queue_index"] = data.get("queue_index", 0)
                 state["active_task"] = data.get("active_task")
@@ -199,6 +205,8 @@ async def load_brain_storage():
                         state["remove_thumbnail"] = recovered.get("remove_thumbnail", False)
                     if "filter_words" in recovered:
                         state["filter_words"] = recovered.get("filter_words", [])
+                    if "control_chat" in recovered and not state.get("control_chat"):
+                        state["control_chat"] = recovered.get("control_chat")
                     logger.info("Successfully recovered state from Saved Messages brain storage.")
                 break
     except Exception as e:
@@ -866,13 +874,89 @@ async def forward_or_copy_cleaned(dest_entity, src_entity, batch_ids, dest_topic
 
     return sent_ids
 
+# --- CONTROL CHAT RESTRICTION FILTER ---
+
+_cached_control_chat_id = None
+_last_control_chat_str = None
+
+async def check_control_chat(event):
+    """
+    Validates whether the incoming event was sent in the designated CONTROL_CHAT.
+    - If control_chat is not set: allows commands from any chat.
+    - If control_chat is 'me': allows ONLY in Saved Messages.
+    - If control_chat is set to a bot/channel/chat (e.g. '@MyBot' or '-100123...'):
+      allows ONLY in that specific chat, PLUS 'me' (Saved Messages is always kept as emergency override).
+    """
+    global _cached_control_chat_id, _last_control_chat_str
+
+    ctrl = state.get("control_chat")
+    if not ctrl:
+        return True
+
+    # Saved Messages ('me') is always permitted as emergency override
+    try:
+        my_id = (await client.get_me()).id
+        if event.chat_id == my_id:
+            return True
+    except Exception:
+        pass
+
+    if str(ctrl).strip().lower() == 'me':
+        return False
+
+    # Check if we need to resolve/cache the control chat ID
+    if _last_control_chat_str != ctrl or _cached_control_chat_id is None:
+        _last_control_chat_str = ctrl
+        resolved_id = None
+        s_ctrl = str(ctrl).strip()
+
+        # If it's a numeric ID
+        if s_ctrl.lstrip('-').isdigit():
+            resolved_id = normalize_chat_id(s_ctrl)
+        else:
+            try:
+                ent = await client.get_input_entity(s_ctrl)
+                resolved_id = utils.get_peer_id(ent)
+            except Exception as e:
+                logger.warning(f"Could not resolve control chat entity '{ctrl}': {e}")
+        _cached_control_chat_id = resolved_id
+
+    if _cached_control_chat_id and event.chat_id == _cached_control_chat_id:
+        return True
+
+    # Fallback username comparison if get_chat() has username
+    if str(ctrl).startswith('@'):
+        target_username = str(ctrl).lstrip('@').lower()
+        try:
+            chat = await event.get_chat()
+            if getattr(chat, 'username', None) and chat.username.lower() == target_username:
+                if not _cached_control_chat_id:
+                    _cached_control_chat_id = event.chat_id
+                return True
+        except Exception:
+            pass
+
+    return False
+
+def require_control_chat(func):
+    """Decorator to gate command handlers to the configured control chat only."""
+    @functools.wraps(func)
+    async def wrapper(event, *args, **kwargs):
+        if not await check_control_chat(event):
+            return
+        return await func(event, *args, **kwargs)
+    return wrapper
+
 # --- COMMAND HANDLERS ---
 
 @client.on(events.NewMessage(pattern=r'^/(?:start|help)$', outgoing=True))
+@require_control_chat
 async def help_handler(event):
     dest_str = state.get('dest_link') or 'Not Set'
     dest_chat, dest_topic_id, _, _, _, dest_has_topic = parse_destination_link(dest_str)
     dest_topic_display = f" (Topic ID: `{dest_topic_id}`)" if dest_topic_id else ""
+
+    ctrl_display = state.get('control_chat') or 'All Chats (Unrestricted)'
 
     help_text = (
         "🤖 **Telegram History Cloner & Topic Engine**\n\n"
@@ -882,6 +966,8 @@ async def help_handler(event):
         "• Telegram Mini App & Web Dashboard (`/app`)\n"
         "• Smart Text Analysis & selective/all text pinning (`/scan`, `/pintext`)\n"
         "• Auto-clean temporary checkpoint headers (`/cleanheader`)\n"
+        "• Video thumbnail stripping & Caption word/sentence filter\n"
+        "• Dedicated Control Chat mode: isolate bot commands to your own bot or chat!\n"
         "• From-To Link & ID range forwarding\n"
         "• Multi-topic/channel queue: paste 10+ links and go to sleep!\n"
         "• Whole-group topic auto-discovery\n"
@@ -890,6 +976,7 @@ async def help_handler(event):
         "• Saved Messages Cloud Brain Storage\n\n"
         "📋 **Commands:**\n"
         "• `/app` — Open Web Dashboard & Mini App interface\n"
+        "• `/setcontrolchat <bot|group|me|off>` — Restrict commands exclusively to a specific bot/chat\n"
         "• `/scan <source> [topic]` — Analyze topic & preview pure text messages\n"
         "• `/pintext <all|off>` — Auto-pin forwarded text messages in destination\n"
         "• `/cleanheader <on|off>` — Auto-delete checkpoint header after clone\n"
@@ -906,12 +993,14 @@ async def help_handler(event):
         "• `/stop` — Cancel active task & wipe queue\n"
         "• `/purge` — Bulk delete last forwarded messages from destination\n\n"
         f"🎯 **Destination:** `{dest_str}`{dest_topic_display}\n"
+        f"🎮 **Control Chat:** `{ctrl_display}`\n"
         f"👤 **Send As:** `{state.get('send_as_link') or 'Default (Anonymous if enabled)'}`\n"
         f"📌 **Pin Text Mode:** `{state.get('pin_text_mode', 'none')}` | 🧹 **Clean Header:** `{'ON' if state.get('delete_header_on_finish', True) else 'OFF'}`"
     )
     await event.reply(help_text)
 
 @client.on(events.NewMessage(pattern=r'^/setdest(?:\s+(.+))?$', outgoing=True))
+@require_control_chat
 async def set_dest_handler(event):
     raw = event.pattern_match.group(1)
     if not raw:
@@ -965,6 +1054,7 @@ async def set_dest_handler(event):
         )
 
 @client.on(events.NewMessage(pattern=r'^/(?:fromto|setfromto|range)(?:\s+([\s\S]+))?$', outgoing=True))
+@require_control_chat
 async def fromto_handler(event):
     if state.get("is_running"):
         await event.reply("⚠️ A clone queue is actively processing! Use `/queue`, `/status`, or `/stop`.")
@@ -1131,6 +1221,7 @@ async def fromto_handler(event):
         asyncio.create_task(run_queue_pipeline(dest_entity, status_msg))
 
 @client.on(events.NewMessage(pattern=r'^/setsendas(?:\s+(.+))?$', outgoing=True))
+@require_control_chat
 async def set_send_as_handler(event):
     raw = event.pattern_match.group(1)
     if not raw or raw.strip().lower() in ['off', 'none', 'clear', 'default']:
@@ -1152,6 +1243,7 @@ async def set_send_as_handler(event):
         await event.reply(f"❌ Could not resolve entity for Send As: `{e}`")
 
 @client.on(events.NewMessage(pattern=r'^/queue$', outgoing=True))
+@require_control_chat
 async def queue_handler(event):
     q = state.get("queue", [])
     if not q:
@@ -1168,6 +1260,7 @@ async def queue_handler(event):
     await event.reply(text)
 
 @client.on(events.NewMessage(pattern=r'^/status$', outgoing=True))
+@require_control_chat
 async def status_handler(event):
     task = state.get("active_task")
     q = state.get("queue", [])
@@ -1201,6 +1294,7 @@ async def status_handler(event):
     await event.reply(status_text)
 
 @client.on(events.NewMessage(pattern=r'^/pause$', outgoing=True))
+@require_control_chat
 async def pause_handler(event):
     if not state.get("is_running"):
         await event.reply("⚠️ No active task is currently running.")
@@ -1212,6 +1306,7 @@ async def pause_handler(event):
     await event.reply("⏸️ **Cloner Paused.** Execution safely frozen.")
 
 @client.on(events.NewMessage(pattern=r'^/resume$', outgoing=True))
+@require_control_chat
 async def resume_handler(event):
     if not state.get("is_running"):
         await event.reply("⚠️ No active task to resume.")
@@ -1223,6 +1318,7 @@ async def resume_handler(event):
     await event.reply("▶️ **Cloner Resumed.** Continuing pipeline.")
 
 @client.on(events.NewMessage(pattern=r'^/stop$', outgoing=True))
+@require_control_chat
 async def stop_handler(event):
     if not state.get("is_running") and not state.get("queue"):
         await event.reply("⚠️ No task or queue is active.")
@@ -1238,6 +1334,7 @@ async def stop_handler(event):
     await event.reply("🛑 **Pipeline Stopped & Queue Cleared.**")
 
 @client.on(events.NewMessage(pattern=r'^/purge$', outgoing=True))
+@require_control_chat
 async def purge_handler(event):
     sent_ids = state.get("last_sent_ids", [])
     if not sent_ids:
@@ -1267,6 +1364,7 @@ async def purge_handler(event):
     await prog.edit(f"✅ **Purge Completed!** Deleted {deleted} messages from destination.")
 
 @client.on(events.NewMessage(pattern=r'^/(?:scan|analyze)(?:\s+(.+))?$', outgoing=True))
+@require_control_chat
 async def scan_command_handler(event):
     raw = event.pattern_match.group(1)
     if not raw:
@@ -1311,6 +1409,7 @@ async def scan_command_handler(event):
         await status_m.edit(f"❌ Analysis failed: `{e}`")
 
 @client.on(events.NewMessage(pattern=r'^/pintext(?:\s+(.+))?$', outgoing=True))
+@require_control_chat
 async def pintext_command_handler(event):
     arg = (event.pattern_match.group(1) or '').strip().lower()
     if arg in ['on', 'all', 'yes', 'true']:
@@ -1330,6 +1429,7 @@ async def pintext_command_handler(event):
         )
 
 @client.on(events.NewMessage(pattern=r'^/cleanheader(?:\s+(.+))?$', outgoing=True))
+@require_control_chat
 async def cleanheader_command_handler(event):
     arg = (event.pattern_match.group(1) or '').strip().lower()
     if arg in ['on', 'yes', 'true']:
@@ -1347,6 +1447,7 @@ async def cleanheader_command_handler(event):
         await event.reply(f"🧹 **Current Clean Header setting:** `{current}`\nUsage: `/cleanheader <on|off>`")
 
 @client.on(events.NewMessage(pattern=r'^/removethumb(?:\s+(.+))?$', outgoing=True))
+@require_control_chat
 async def removethumb_command_handler(event):
     arg = (event.pattern_match.group(1) or '').strip().lower()
     if arg in ['on', 'yes', 'true']:
@@ -1364,6 +1465,7 @@ async def removethumb_command_handler(event):
         await event.reply(f"🚫 **Remove Video Thumbnails setting:** `{current}`\nUsage: `/removethumb <on|off>`")
 
 @client.on(events.NewMessage(pattern=r'^/filter(?:\s+([\s\S]+))?$', outgoing=True))
+@require_control_chat
 async def filter_command_handler(event):
     arg = (event.pattern_match.group(1) or '').strip()
     if not arg:
@@ -1388,7 +1490,42 @@ async def filter_command_handler(event):
         words_formatted = "\n".join([f"• `{w}`" for w in words])
         await event.reply(f"✂️ **Word Filters set ({len(words)} items):**\n{words_formatted}\n\nThese words/sentences will be stripped from captions and messages during transfer!")
 
+@client.on(events.NewMessage(pattern=r'^/setcontrolchat(?:\s+(.+))?$', outgoing=True))
+@require_control_chat
+async def setcontrolchat_command_handler(event):
+    raw_target = (event.pattern_match.group(1) or '').strip()
+    if not raw_target:
+        current = state.get("control_chat") or "All Chats (Unrestricted)"
+        await event.reply(
+            f"🎮 **Control Chat Status:** `{current}`\n\n"
+            f"**Usage:**\n"
+            f"• `/setcontrolchat @MyBotName` — Restrict bot to only listen inside chat with `@MyBotName`\n"
+            f"• `/setcontrolchat me` — Restrict bot to only listen inside Saved Messages\n"
+            f"• `/setcontrolchat -10012345678` — Restrict bot to a specific private group\n"
+            f"• `/setcontrolchat off` — Allow commands from any chat (unrestricted)"
+        )
+        return
+
+    if raw_target.lower() in ['off', 'none', 'clear', 'all']:
+        state["control_chat"] = None
+        global _cached_control_chat_id
+        _cached_control_chat_id = None
+        save_local_config()
+        await sync_brain_storage()
+        await event.reply("🔓 **Control Chat Restriction: OFF**\nBot will listen to commands in any chat.")
+    else:
+        state["control_chat"] = raw_target
+        _cached_control_chat_id = None
+        save_local_config()
+        await sync_brain_storage()
+        await event.reply(
+            f"🔒 **Control Chat Locked:** `{raw_target}`\n\n"
+            f"From now on, the bot will **ONLY** listen to commands inside `{raw_target}`!\n"
+            f"*(Emergency note: Saved Messages 'me' will always remain active as a backup control channel)*."
+        )
+
 @client.on(events.NewMessage(pattern=r'^/(?:app|dashboard|web|miniapp)$', outgoing=True))
+@require_control_chat
 async def app_command_handler(event):
     port = os.environ.get("PORT", "8080")
     render_url = os.environ.get("RENDER_EXTERNAL_URL") or f"http://localhost:{port}"
@@ -1401,6 +1538,7 @@ async def app_command_handler(event):
 # --- CLONE QUEUE COMPILER & RUNNER ---
 
 @client.on(events.NewMessage(pattern=r'^/clone(?:\s+([\s\S]+))?$', outgoing=True))
+@require_control_chat
 async def clone_handler(event):
     if state.get("is_running"):
         await event.reply("⚠️ A clone queue is actively processing! Use `/queue`, `/status`, or `/stop`.")
@@ -2131,6 +2269,7 @@ async def handle_api_status(request):
         "active_task": active_summary,
         "current_status": state.get("current_status", "Idle"),
         "dest_link": state.get("dest_link"),
+        "control_chat": state.get("control_chat"),
         "remove_thumbnail": state.get("remove_thumbnail", False),
         "filter_words": state.get("filter_words", [])
     })

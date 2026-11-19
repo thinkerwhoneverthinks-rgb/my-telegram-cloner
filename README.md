@@ -134,6 +134,7 @@ Render provides free cloud web services that run your bot 24/7.
    | `API_HASH` | `0123456789abcdef...` | Your Telegram API Hash |
    | `SESSION_STRING` | `1BVts...` | The string session generated in Step B |
    | `PORT` | `8080` | Port for the built-in health-check server |
+   | `CONTROL_CHAT` | `@MyBotName` *(Optional)* | Restricts all commands to your dedicated bot or chat only! |
 5. Click **Deploy Web Service**.
 6. Once deployed, Render will provide a public URL for your web app:
    `https://telegram-cloner-xxxx.onrender.com`
@@ -176,6 +177,7 @@ All commands must be sent from your own Telegram account (outgoing messages):
 | **`/scan <source> [topic_id]`** | `/scan https://t.me/c/123/55` | Pre-scans source topic in MTProto, displays message counts and text post snippets. |
 | **`/pintext <all\|off>`** | `/pintext all` | Auto-pins forwarded pure text messages in destination (ignores photos/videos). |
 | **`/cleanheader <on\|off>`** | `/cleanheader on` | Auto-deletes checkpoint header message once all batches of a task finish. |
+| **`/setcontrolchat <chat\|off>`** | `/setcontrolchat @MyBot` | **Locks bot commands** to your specific bot, channel, or Saved Messages (`me`). Stops all `/start` interference! |
 | **`/app`** | `/app` | Displays your Telegram Mini App & Web Dashboard URL. |
 | **`/setsendas <link\|off>`** | `/setsendas @MyChannel` | Sets a channel to send as, or `off` for default (Anonymous Admin). |
 | **`/queue`** | `/queue` | Displays all pending and active items in the queue. |

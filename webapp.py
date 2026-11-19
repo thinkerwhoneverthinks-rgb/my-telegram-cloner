@@ -630,7 +630,7 @@ def get_webapp_html():
         }
 
         const term = document.getElementById('terminal-out');
-        term.textContent = `Status: ${data.current_status || 'Idle'}\nActive Task: ${data.active_task ? data.active_task.title : 'None'}\nQueue Index: ${data.queue_index || 0}/${(data.queue || []).length}`;
+        term.textContent = `Status: ${data.current_status || 'Idle'}\nActive Task: ${data.active_task ? data.active_task.title : 'None'}\nQueue Index: ${data.queue_index || 0}/${(data.queue || []).length}\nControl Chat: ${data.control_chat || 'All Chats (Unrestricted)'}`;
       } catch (err) {
         console.error('Status fetch error:', err);
       }
