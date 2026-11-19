@@ -77,7 +77,9 @@ state = {
     "next_breather_threshold": random.randint(BREATHER_BATCHES_MIN, BREATHER_BATCHES_MAX),
     "delete_header_on_finish": True,
     "pin_text_mode": "none",
-    "pinned_ids": []
+    "pinned_ids": [],
+    "remove_thumbnail": False,
+    "filter_words": []
 }
 
 # --- PERSISTENCE & TELEGRAM "BRAIN STORAGE" ---
@@ -97,7 +99,9 @@ def get_serializable_state():
         "total_sent_count": len(state.get("last_sent_ids", [])),
         "delete_header_on_finish": state.get("delete_header_on_finish", True),
         "pin_text_mode": state.get("pin_text_mode", "none"),
-        "pinned_ids": state.get("pinned_ids", [])
+        "pinned_ids": state.get("pinned_ids", []),
+        "remove_thumbnail": state.get("remove_thumbnail", False),
+        "filter_words": state.get("filter_words", [])
     }
 
 def save_local_config():
@@ -124,6 +128,10 @@ def load_local_config():
                     state["pin_text_mode"] = data["pin_text_mode"]
                 if "pinned_ids" in data:
                     state["pinned_ids"] = data["pinned_ids"]
+                if "remove_thumbnail" in data:
+                    state["remove_thumbnail"] = data["remove_thumbnail"]
+                if "filter_words" in data:
+                    state["filter_words"] = data["filter_words"]
                 logger.info("Local config loaded successfully.")
         except Exception as e:
             logger.error(f"Error loading local config: {e}")
@@ -187,10 +195,51 @@ async def load_brain_storage():
                         state["is_running"] = recovered.get("is_running")
                     if recovered.get("active_task"):
                         state["active_task"] = recovered.get("active_task")
+                    if "remove_thumbnail" in recovered:
+                        state["remove_thumbnail"] = recovered.get("remove_thumbnail", False)
+                    if "filter_words" in recovered:
+                        state["filter_words"] = recovered.get("filter_words", [])
                     logger.info("Successfully recovered state from Saved Messages brain storage.")
                 break
     except Exception as e:
         logger.warning(f"Could not load brain storage from Saved Messages: {e}")
+
+# --- MEDIA & CAPTION FILTER UTILITIES ---
+
+BLANK_THUMB_FILE = 'blank_thumb.png'
+# 1x1 neutral transparent/black PNG (65 bytes)
+BLANK_PNG_BYTES = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82'
+
+def get_or_create_blank_thumb():
+    """Generates a 65-byte 1x1 neutral image used to strip video thumbnails without downloading."""
+    if not os.path.exists(BLANK_THUMB_FILE):
+        try:
+            with open(BLANK_THUMB_FILE, 'wb') as f:
+                f.write(BLANK_PNG_BYTES)
+        except Exception as e:
+            logger.error(f"Error creating blank thumbnail: {e}")
+    return BLANK_THUMB_FILE
+
+def clean_caption(text, filter_words=None):
+    """Removes blacklisted words, phrases, or sentences from text/captions."""
+    if not text:
+        return ""
+    if not filter_words:
+        return text
+    result = text
+    for item in filter_words:
+        if not item:
+            continue
+        item_strip = str(item).strip()
+        if not item_strip:
+            continue
+        try:
+            result = re.sub(re.escape(item_strip), "", result, flags=re.IGNORECASE)
+        except Exception:
+            result = result.replace(item_strip, "")
+    result = re.sub(r'[ \t]+', ' ', result)
+    result = re.sub(r'\n\s*\n\s*\n+', '\n\n', result)
+    return result.strip()
 
 # --- LINK PARSER & METADATA UTILITIES ---
 
@@ -733,6 +782,90 @@ async def forward_batch_clean(dest_entity, src_entity, batch_ids, dest_topic_id=
                 await asyncio.sleep(10)
     return None
 
+async def forward_or_copy_cleaned(dest_entity, src_entity, batch_ids, dest_topic_id=None, send_as_entity=None, remove_thumb=False, filter_words=None):
+    """
+    Forwards/copies messages by re-using cloud media pointers directly on Telegram's servers.
+    - Removes blacklisted words/sentences from text and captions.
+    - Strips existing branded thumbnails from videos (using neutral thumbnail without downloading videos).
+    - ZERO bytes of video/media files are downloaded or uploaded.
+    """
+    filter_words = filter_words or []
+    sent_ids = []
+
+    thumb_file = get_or_create_blank_thumb() if remove_thumb else None
+
+    try:
+        msgs = await client.get_messages(src_entity, ids=batch_ids)
+    except Exception as ge:
+        logger.error(f"Failed to fetch source messages for cleaned copy: {ge}")
+        return []
+
+    if not isinstance(msgs, list):
+        msgs = [msgs] if msgs else []
+
+    send_kwargs = {}
+    if dest_topic_id:
+        send_kwargs["reply_to"] = int(dest_topic_id)
+    if send_as_entity:
+        send_kwargs["send_as"] = send_as_entity
+
+    for m in msgs:
+        if not m or getattr(m, '_empty', False) or getattr(m, 'action', None):
+            continue
+
+        raw_text = m.text or getattr(m, 'message', '') or ''
+        cleaned_text = clean_caption(raw_text, filter_words)
+
+        try:
+            if m.media:
+                is_video = False
+                if getattr(m, 'video', None):
+                    is_video = True
+                elif getattr(m, 'document', None):
+                    for attr in getattr(m.document, 'attributes', []):
+                        if attr.__class__.__name__ == 'DocumentAttributeVideo':
+                            is_video = True
+                            break
+
+                target_thumb = thumb_file if (is_video and remove_thumb) else None
+
+                # Send using existing media reference (Zero download/upload!)
+                res = await client.send_file(
+                    dest_entity,
+                    file=m.media,
+                    caption=cleaned_text,
+                    thumb=target_thumb,
+                    supports_streaming=True if is_video else False,
+                    **send_kwargs
+                )
+                if res:
+                    if hasattr(res, 'id'):
+                        sent_ids.append(res.id)
+                    elif isinstance(res, list) and res and hasattr(res[0], 'id'):
+                        sent_ids.append(res[0].id)
+            else:
+                # Text message
+                if cleaned_text:
+                    res = await client.send_message(
+                        dest_entity,
+                        cleaned_text,
+                        **send_kwargs
+                    )
+                    if res and hasattr(res, 'id'):
+                        sent_ids.append(res.id)
+
+            await asyncio.sleep(0.4)
+
+        except errors.FloodWaitError as fwe:
+            logger.warning(f"FloodWait in cleaned transfer: sleeping {fwe.seconds}s")
+            await asyncio.sleep(fwe.seconds + 5)
+        except errors.ChatForwardsRestrictedError:
+            raise
+        except Exception as me:
+            logger.error(f"Error copying cleaned message {m.id}: {me}")
+
+    return sent_ids
+
 # --- COMMAND HANDLERS ---
 
 @client.on(events.NewMessage(pattern=r'^/(?:start|help)$', outgoing=True))
@@ -760,6 +893,8 @@ async def help_handler(event):
         "• `/scan <source> [topic]` — Analyze topic & preview pure text messages\n"
         "• `/pintext <all|off>` — Auto-pin forwarded text messages in destination\n"
         "• `/cleanheader <on|off>` — Auto-delete checkpoint header after clone\n"
+        "• `/removethumb <on|off>` — Strip existing video thumbnails without downloading\n"
+        "• `/filter <words|off>` — Remove specific words/sentences from captions\n"
         "• `/setdest <link_or_id>` — Set target group, channel, or specific topic\n"
         "• `/fromto <from> <to>` — Forward message range (same chat) OR forward to destination\n"
         "• `/range <from> <to>` — Quick message range forwarder into destination topic\n"
@@ -1211,6 +1346,48 @@ async def cleanheader_command_handler(event):
         current = "ON" if state.get("delete_header_on_finish", True) else "OFF"
         await event.reply(f"🧹 **Current Clean Header setting:** `{current}`\nUsage: `/cleanheader <on|off>`")
 
+@client.on(events.NewMessage(pattern=r'^/removethumb(?:\s+(.+))?$', outgoing=True))
+async def removethumb_command_handler(event):
+    arg = (event.pattern_match.group(1) or '').strip().lower()
+    if arg in ['on', 'yes', 'true']:
+        state["remove_thumbnail"] = True
+        save_local_config()
+        await sync_brain_storage()
+        await event.reply("🚫 **Remove Video Thumbnails: ON**\nAll existing video thumbnails will be stripped automatically during transfer. No image upload required!")
+    elif arg in ['off', 'no', 'false']:
+        state["remove_thumbnail"] = False
+        save_local_config()
+        await sync_brain_storage()
+        await event.reply("🚫 **Remove Video Thumbnails: OFF**\nOriginal video thumbnails will be preserved.")
+    else:
+        current = "ON" if state.get("remove_thumbnail", False) else "OFF"
+        await event.reply(f"🚫 **Remove Video Thumbnails setting:** `{current}`\nUsage: `/removethumb <on|off>`")
+
+@client.on(events.NewMessage(pattern=r'^/filter(?:\s+([\s\S]+))?$', outgoing=True))
+async def filter_command_handler(event):
+    arg = (event.pattern_match.group(1) or '').strip()
+    if not arg:
+        current_filters = state.get("filter_words", [])
+        if current_filters:
+            words_formatted = "\n".join([f"• `{w}`" for w in current_filters])
+            await event.reply(f"✂️ **Active Word Filters ({len(current_filters)}):**\n{words_formatted}\n\nTo update: `/filter word1, word2, ...`\nTo clear: `/filter off`")
+        else:
+            await event.reply("✂️ **Word Filter:** None active.\nUsage: `/filter word1, word2, ...` or `/filter off` to clear.")
+        return
+
+    if arg.lower() in ['off', 'none', 'clear', 'disable']:
+        state["filter_words"] = []
+        save_local_config()
+        await sync_brain_storage()
+        await event.reply("✂️ **Word Filters cleared!** Captions will not be modified.")
+    else:
+        words = [w.strip() for w in re.split(r'[\r\n,]+', arg) if w.strip()]
+        state["filter_words"] = words
+        save_local_config()
+        await sync_brain_storage()
+        words_formatted = "\n".join([f"• `{w}`" for w in words])
+        await event.reply(f"✂️ **Word Filters set ({len(words)} items):**\n{words_formatted}\n\nThese words/sentences will be stripped from captions and messages during transfer!")
+
 @client.on(events.NewMessage(pattern=r'^/(?:app|dashboard|web|miniapp)$', outgoing=True))
 async def app_command_handler(event):
     port = os.environ.get("PORT", "8080")
@@ -1325,7 +1502,9 @@ async def clone_handler(event):
                     "end_id": end_val,
                     "is_range": True,
                     "mode": mode,
-                    "target_topic_id": dest_topic_id
+                    "target_topic_id": dest_topic_id,
+                    "remove_thumbnail": state.get("remove_thumbnail", False),
+                    "filter_words": list(state.get("filter_words", []))
                 })
             except Exception as e:
                 logger.error(f"Error resolving link pair: {e}")
@@ -1362,7 +1541,9 @@ async def clone_handler(event):
                                 "end_id": None,
                                 "is_range": False,
                                 "mode": mode,
-                                "target_topic_id": dest_topic_id
+                                "target_topic_id": dest_topic_id,
+                                "remove_thumbnail": state.get("remove_thumbnail", False),
+                                "filter_words": list(state.get("filter_words", []))
                             })
                         continue
 
@@ -1391,7 +1572,9 @@ async def clone_handler(event):
                 "end_id": end_id,
                 "is_range": is_range,
                 "mode": mode,
-                "target_topic_id": dest_topic_id
+                "target_topic_id": dest_topic_id,
+                "remove_thumbnail": state.get("remove_thumbnail", False),
+                "filter_words": list(state.get("filter_words", []))
             })
 
     if not new_queue:
@@ -1738,24 +1921,52 @@ async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
         if not state.get("is_running"):
             return
 
-        # Announce 100-message single API call dispatch
+        is_cleaned_mode = task.get("remove_thumbnail", False) or bool(task.get("filter_words"))
+
+        # Announce batch dispatch
         current_total_sent = len(state.get("last_sent_ids", []))
+        if is_cleaned_mode:
+            clean_info = []
+            if task.get("remove_thumbnail"):
+                clean_info.append("Thumbnails Stripped")
+            if task.get("filter_words"):
+                clean_info.append(f"{len(task.get('filter_words'))} Word Filters")
+            sub_info = f"⚡ *Processing ({', '.join(clean_info)} | 0 MB Downloaded)...*"
+            call_type = "(Cleaned Cloud Reference)"
+        else:
+            sub_info = "⚡ *Forwarding in 1 MTProto request...*"
+            call_type = "(**1 single API call**)"
+
         await safe_edit_status(
             status_msg,
             f"🚀 **Dispatching Batch #{b_idx}/{total_batches} for *\"{topic_title}\"*...**\n\n"
             f"📋 Item: `{q_idx}/{q_len}` | 🎯 Target: `{target_desc}`\n"
-            f"📦 Batch Size: `{len(batch_ids)}` messages (**1 single API call**)\n"
+            f"📦 Batch Size: `{len(batch_ids)}` messages {call_type}\n"
             f"📊 Total Transferred: `{current_total_sent}` messages\n"
-            f"⚡ *Forwarding in 1 MTProto request...*"
+            f"{sub_info}"
         )
 
         batch_sent_ids = []
         try:
-            sent = await forward_batch_clean(dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity)
+            if is_cleaned_mode:
+                sent = await forward_or_copy_cleaned(
+                    dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity,
+                    remove_thumb=task.get("remove_thumbnail", False),
+                    filter_words=task.get("filter_words", [])
+                )
+            else:
+                sent = await forward_batch_clean(dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity)
         except errors.ChatForwardsRestrictedError:
             logger.warning("ChatForwardsRestrictedError caught during batch forward! Waiting 5 min...")
             await wait_until_unlocked(src_entity, status_msg)
-            sent = await forward_batch_clean(dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity)
+            if is_cleaned_mode:
+                sent = await forward_or_copy_cleaned(
+                    dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity,
+                    remove_thumb=task.get("remove_thumbnail", False),
+                    filter_words=task.get("filter_words", [])
+                )
+            else:
+                sent = await forward_batch_clean(dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity)
 
         if sent:
             batch_sent_ids.extend(sent)
@@ -1887,24 +2098,42 @@ async def handle_webapp_html(request):
     return web.Response(text=html, content_type="text/html")
 
 async def handle_health_check(request):
-    """Health check endpoint for Render/uptime pingers."""
-    return web.Response(text="Render Userbot container instance actively running.")
+    """Ultra-lightweight health check endpoint for Render/uptime pingers (2 bytes)."""
+    return web.Response(text="OK", content_type="text/plain")
 
 async def handle_api_status(request):
-    """Returns real-time status and operational metrics to the web dashboard."""
-    data = get_serializable_state()
-    data["is_running"] = state.get("is_running", False)
-    data["is_paused"] = state.get("is_paused", False)
-    data["total_transferred"] = len(state.get("last_sent_ids", []))
-    data["queue_len"] = len(state.get("queue", []))
-    data["current_status"] = state.get("current_status", "Idle")
-    data["dest_link"] = state.get("dest_link")
-    data["active_task"] = state.get("active_task")
-    data["queue_index"] = state.get("queue_index", 0)
-    data["queue"] = state.get("queue", [])
-    data["pin_text_mode"] = state.get("pin_text_mode", "none")
-    data["delete_header_on_finish"] = state.get("delete_header_on_finish", True)
-    return web.json_response(data)
+    """Returns lightweight real-time status and operational metrics to the web dashboard."""
+    active_summary = None
+    if state.get("active_task"):
+        at = state["active_task"]
+        active_summary = {
+            "title": at.get("title"),
+            "mode": at.get("mode"),
+            "batches_done": at.get("batches_done", 0),
+            "last_src_id": at.get("last_src_id"),
+            "remove_thumbnail": at.get("remove_thumbnail", False),
+            "filter_words_count": len(at.get("filter_words", []))
+        }
+
+    q_items = []
+    for t in state.get("queue", []):
+        q_items.append({
+            "title": t.get("title"),
+            "mode": t.get("mode")
+        })
+
+    return web.json_response({
+        "is_running": state.get("is_running", False),
+        "is_paused": state.get("is_paused", False),
+        "total_sent_count": len(state.get("last_sent_ids", [])),
+        "queue_index": state.get("queue_index", 0),
+        "queue": q_items,
+        "active_task": active_summary,
+        "current_status": state.get("current_status", "Idle"),
+        "dest_link": state.get("dest_link"),
+        "remove_thumbnail": state.get("remove_thumbnail", False),
+        "filter_words": state.get("filter_words", [])
+    })
 
 async def handle_api_analyze(request):
     """Pre-scans the source topic/chat to identify and preview all pure text messages."""
@@ -1952,6 +2181,15 @@ async def handle_api_clone(request):
         mode = body.get("mode") or "here"
         range_input = (body.get("range") or "").strip()
         clean_header = bool(body.get("clean_header", True))
+        remove_thumb = bool(body.get("remove_thumbnail", False))
+        raw_filter_words = body.get("filter_words", "")
+        if isinstance(raw_filter_words, str):
+            filter_words = [w.strip() for w in re.split(r'[\r\n,]+', raw_filter_words) if w.strip()]
+        elif isinstance(raw_filter_words, list):
+            filter_words = [str(w).strip() for w in raw_filter_words if str(w).strip()]
+        else:
+            filter_words = []
+
         pin_mode = body.get("pin_mode") or "none"
         pinned_ids = [int(x) for x in body.get("pinned_ids", []) if str(x).isdigit()]
         pure_text_ids = [int(x) for x in body.get("pure_text_ids", []) if str(x).isdigit()]
@@ -1968,6 +2206,8 @@ async def handle_api_clone(request):
         state["delete_header_on_finish"] = clean_header
         state["pin_text_mode"] = pin_mode
         state["pinned_ids"] = pinned_ids
+        state["remove_thumbnail"] = remove_thumb
+        state["filter_words"] = filter_words
         save_local_config()
         await sync_brain_storage()
 
@@ -2034,6 +2274,8 @@ async def handle_api_clone(request):
             "mode": mode,
             "target_topic_id": d_topic_id,
             "clean_header": clean_header,
+            "remove_thumbnail": remove_thumb,
+            "filter_words": filter_words,
             "pin_text_mode": pin_mode,
             "pinned_ids": pinned_ids,
             "pure_text_ids": pure_text_ids

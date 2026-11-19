@@ -142,18 +142,22 @@ Render provides free cloud web services that run your bot 24/7.
 
 ## ⏱️ 3. Keeping the Bot Alive with UptimeRobot
 
-Render puts free services to sleep after 15 minutes of HTTP inactivity. The bot has a built-in `aiohttp` web server on port `8080`. Ping it every 5 minutes using UptimeRobot so it **never sleeps**.
+Render puts free services to sleep after 15 minutes of HTTP inactivity. The bot has a built-in ultra-lightweight `aiohttp` web server on port `8080`. Ping it every 5 minutes using UptimeRobot so it **never sleeps**.
+
+> [!IMPORTANT]
+> Always set the URL in UptimeRobot to your `/ping` endpoint (e.g. `https://telegram-cloner-xxxx.onrender.com/ping`). 
+> The `/ping` endpoint returns an ultra-lightweight 2-byte response (`OK`), preventing unnecessary bandwidth usage on Render's 100 GB monthly free quota!
 
 1. Go to [uptimerobot.com](https://uptimerobot.com) and create a free account.
 2. Click **Add New Monitor**.
 3. Configure the monitor:
    * **Monitor Type:** `HTTP(s)`
    * **Friendly Name:** `Render Telegram Cloner`
-   * **URL (or IP):** `https://telegram-cloner-xxxx.onrender.com` *(Paste your Render public URL)*
+   * **URL (or IP):** `https://telegram-cloner-xxxx.onrender.com/ping` *(Use /ping to save bandwidth!)*
    * **Monitoring Interval:** `Every 5 minutes`
 4. Click **Create Monitor**.
 
-Now UptimeRobot pings your bot every 5 minutes, keeping it online and active 24/7!
+Now UptimeRobot pings your bot every 5 minutes using almost zero bandwidth, keeping it online 24/7!
 
 ---
 
@@ -167,6 +171,8 @@ All commands must be sent from your own Telegram account (outgoing messages):
 | **`/fromto <from> <to>`** | `/fromto https://t.me/c/123/10 https://t.me/c/123/150` | Forwards range from start link to end link (same chat) OR sets destination to link 2 and clones link 1! |
 | **`/range <from> <to>`** | `/range https://t.me/c/123/10 https://t.me/c/123/150` | Quick message range forwarder into destination topic. |
 | **`/clone [new\|here] <links>`** | `/clone here https://t.me/c/.../1 https://t.me/c/.../2` | **Queues 1 or many links** (or entire groups). Supports `<from> to <to>` syntax! |
+| **`/removethumb <on\|off>`** | `/removethumb on` | **Strips existing video thumbnails** automatically. Zero download, zero picture upload needed! |
+| **`/filter <words\|off>`** | `/filter @SpamChannel, Download now` | **Removes blacklisted words, sentences, or usernames** from messages and captions. |
 | **`/scan <source> [topic_id]`** | `/scan https://t.me/c/123/55` | Pre-scans source topic in MTProto, displays message counts and text post snippets. |
 | **`/pintext <all\|off>`** | `/pintext all` | Auto-pins forwarded pure text messages in destination (ignores photos/videos). |
 | **`/cleanheader <on\|off>`** | `/cleanheader on` | Auto-deletes checkpoint header message once all batches of a task finish. |

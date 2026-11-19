@@ -548,6 +548,23 @@ def get_webapp_html():
             <span class="slider"></span>
           </label>
         </div>
+
+        <div class="toggle-row">
+          <div>
+            <div style="font-size:0.9rem; font-weight:500;">🚫 Remove / Strip Video Thumbnails</div>
+            <div style="font-size:0.75rem; color:var(--text-muted);">Strips existing custom/branded thumbnails from videos (no picture upload required)</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="toggle-remove-thumb">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-top:14px;">
+        <label>✂️ Word & Sentence Removal (Optional)</label>
+        <textarea id="filter-words" rows="2" placeholder="Words, phrases, or @usernames to remove (one per line or comma-separated)" style="width:100%; padding:10px; border-radius:var(--radius-sm); background:rgba(15,23,42,0.6); border:1px solid var(--card-border); color:var(--text); font-family:inherit; font-size:0.85rem; resize:vertical;"></textarea>
+        <div style="font-size:0.75rem; color:var(--text-muted); margin-top:4px;">Deletes blacklisted words/sentences and cleans captions automatically without downloading files.</div>
       </div>
 
       <button class="btn btn-primary" id="btn-start" onclick="startClone()" style="margin-top:10px;">
@@ -718,6 +735,9 @@ def get_webapp_html():
 
       updateSelectedIds();
 
+      const removeThumb = document.getElementById('toggle-remove-thumb').checked;
+      const filterWords = document.getElementById('filter-words').value;
+
       const payload = {
         source: src,
         source_topic_id: srcTopic ? parseInt(srcTopic) : null,
@@ -726,6 +746,8 @@ def get_webapp_html():
         mode: mode,
         range: srcRange,
         clean_header: cleanHeader,
+        remove_thumbnail: removeThumb,
+        filter_words: filterWords,
         pin_mode: currentPinMode,
         pinned_ids: Array.from(selectedTextIds),
         pure_text_ids: analyzedData ? analyzedData.text_messages.map(m => m.id) : []
@@ -771,8 +793,25 @@ def get_webapp_html():
       return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
-    setInterval(fetchStatus, 3000);
-    fetchStatus();
+    // Smart Bandwidth-Saving Poller (Stops completely when tab is backgrounded/closed)
+    let pollTimer = null;
+    function startPolling() {
+      if (!pollTimer) {
+        fetchStatus();
+        pollTimer = setInterval(fetchStatus, 10000); // 10s interval (saves 70%+ bandwidth)
+      }
+    }
+    function stopPolling() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopPolling();
+      else startPolling();
+    });
+    startPolling();
   </script>
 </body>
 </html>"""
