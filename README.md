@@ -15,6 +15,13 @@ An asynchronous, cloud-ready Telegram userbot built with **Telethon** and **aioh
 3. [Deploying to Render (24/7 Cloud Hosting)](#-2-deploying-to-render-free-cloud-service)
 4. [Keeping the Bot Alive 24/7 with UptimeRobot](#-3-keeping-the-bot-alive-with-uptimerobot)
 5. [Command Reference & Practical Examples](#-4-command-reference)
+   * [Telegram Mini App & Web Dashboard](#-40-telegram-mini-app--web-dashboard)
+   * [From-To Link Forwarding](#-41-from-to-link-forwarding-start--end-message-range)
+   * [Setting Destination Forum Topics](#-42-setting-destination-forum-topics-setdest)
+   * [Real-Time Progress Tracking](#-43-real-time-progress-tracking-live-every-10-messages)
+   * [Dedicated Control Chat Mode](#-44-dedicated-control-chat-mode-setcontrolchat)
+   * [Video Thumbnail Stripping](#-45-video-thumbnail-stripping-removethumb)
+   * [Word & Sentence Caption Removal](#-46-word--sentence-caption-removal-filter)
 6. [Multi-Topic Queuing: Set Many Topics and Sleep](#-5-multi-topic-queuing-set-many-topics-and-sleep)
 7. [Whole-Group Topic Auto-Discovery](#-6-whole-group-topic-auto-discovery)
 8. [Anonymous Admin & Send-As Identity](#-7-anonymous-admin--sending-under-groupchannel-name)
@@ -27,6 +34,9 @@ An asynchronous, cloud-ready Telegram userbot built with **Telethon** and **aioh
 
 ## 🌟 Key Features
 
+* **Dedicated Control Chat Isolation (`CONTROL_CHAT` & `/setcontrolchat`):** Locks all commands to your personal bot, private group, or Saved Messages. Eliminates annoying `/start` interference when messaging other Telegram bots!
+* **Video Thumbnail Stripping (`/removethumb`):** Automatically wipes custom/branded thumbnails from videos on the fly. **Zero bytes of 1 GB video files are downloaded**, and no image upload is needed!
+* **Word & Sentence Caption Filter (`/filter`):** Automatically strips blacklisted words, links, promo sentences, or usernames from message texts and captions.
 * **Direct Topic Delivery (`top_msg_id`):** Forwards messages directly into specific forum topics without losing thread alignment or creating unwanted duplicate topics.
 * **Live Batch & 10-Message Progress Indicator:** Shows real-time feedback when each batch starts, updates progress every 10 messages collected/read, and displays dispatch countdowns so you always know it's working.
 * **From-To Link Forwarding (`/fromto` & `/range`):** Copy the start message link and end message link directly from Telegram; the bot automatically calculates the range and transfers it into your target destination topic!
@@ -270,6 +280,70 @@ During large transfers, the bot provides continuous visual progress updates:
 3. **Dispatch Notice:** `📤 Forwarding Batch #1 (100 messages) to Topic #55...`
 4. **Delivered Notice:** `✅ Batch #1 Delivered! (100 messages sent). Cooldown delay (42s) before next batch...`
 5. **Breather Breaks:** Shows an auto-countdown during 5–8 min human breathers.
+
+---
+
+## 🎮 4.4 Dedicated Control Chat Mode (`/setcontrolchat`)
+
+Because userbots listen to all outgoing messages by default, sending `/start` or `/help` to another bot could previously trigger your cloner. The **Control Chat Mode** solves this completely by restricting all bot commands to **one specific chat, bot, or group**.
+
+### How to Isolate Your Bot:
+1. **Create a Private Bot with [@BotFather](https://t.me/BotFather):**
+   * Name it anything you like (e.g., `@MyClonerHelperBot`).
+2. **Lock Commands to That Bot:**
+   * In Telegram, simply send:
+     ```text
+     /setcontrolchat @MyClonerHelperBot
+     ```
+   * Or add it to your Render environment variables:
+     * **Key:** `CONTROL_CHAT`
+     * **Value:** `@MyClonerHelperBot` *(or a private group ID / `me`)*
+3. **What Happens Now:**
+   * **Inside `@MyClonerHelperBot`:** All commands (`/start`, `/clone`, `/status`, `/setdest`, etc.) work normally.
+   * **Everywhere else:** The cloner is **100% silent and deaf**. You can send `/start` to hundreds of other bots without any interference!
+   * **Emergency Safety Net:** Your **Saved Messages (`me`)** is always recognized as a backup admin channel, so you can never accidentally lock yourself out.
+
+---
+
+## 🚫 4.5 Video Thumbnail Stripping (`/removethumb`)
+
+Remove promotional, branded, or clickbait thumbnails embedded in source videos **without downloading 1 GB video files** and **without needing to upload any replacement picture**:
+
+* **Turn ON:**
+  ```text
+  /removethumb on
+  ```
+* **Turn OFF:**
+  ```text
+  /removethumb off
+  ```
+* **Check Status:**
+  ```text
+  /removethumb
+  ```
+* **Web Dashboard:** Toggle **"🚫 Remove / Strip Video Thumbnails"** in Card 2 before starting a transfer.
+* **How It Works Under the Hood:** The bot re-uses Telegram's cloud media pointers directly on Telegram's data centers, attaching an ultra-lightweight, neutral 65-byte frame. The original video thumbnail is stripped on the fly with **0 MB downloaded**.
+
+---
+
+## ✂️ 4.6 Word & Sentence Caption Removal (`/filter`)
+
+Clean promotional text, sponsor watermarks, @usernames, or external links from message bodies and video captions automatically during transfer:
+
+* **Add Words/Phrases to Remove:**
+  ```text
+  /filter Join @SpamChannel, Download now, http://t.me/fake_link
+  ```
+* **Clear Filters:**
+  ```text
+  /filter off
+  ```
+* **View Active Filters:**
+  ```text
+  /filter
+  ```
+* **Web Dashboard:** Enter unwanted phrases or sentences in the **"✂️ Word & Sentence Removal"** box (one per line or comma-separated).
+* **Smart Cleaning:** Words and sentences are deleted case-insensitively, and leftover empty lines or spaces are automatically formatted cleanly.
 
 ---
 
