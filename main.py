@@ -1,11 +1,12 @@
 import os
 import re
+import io
 import json
 import asyncio
 import logging
 import random
 import functools
-from datetime import datetime
+from datetime import datetime, timezone
 from telethon import TelegramClient, events, errors, utils
 from telethon.sessions import StringSession
 from telethon import functions
@@ -76,6 +77,8 @@ state = {
     "queue_index": 0,
     "active_task": None,
     "last_sent_ids": [],
+    "total_sent_count": 0,
+    "last_updated": None,
     "batches_since_breather": 0,
     "next_breather_threshold": random.randint(BREATHER_BATCHES_MIN, BREATHER_BATCHES_MAX),
     "delete_header_on_finish": True,
@@ -84,6 +87,52 @@ state = {
     "remove_thumbnail": False,
     "filter_words": []
 }
+
+# Active background pipeline tracking (prevents overlapping/stale runs on /stop -> /clone)
+active_pipeline_task = None
+current_run_id = 0
+_brain_sync_lock = asyncio.Lock()
+_has_local_config = False
+BRAIN_FILE_NAME = 'cloner_brain_state.json'
+TELEGRAM_MAX_MSG_LEN = 3950
+
+def now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+def _parse_iso(ts):
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace('Z', '+00:00'))
+    except Exception:
+        return None
+
+def _is_run_active(run_id=None):
+    return bool(state.get("is_running")) and (run_id is None or run_id == current_run_id)
+
+async def cancel_active_pipeline():
+    """Cancels any running queue pipeline task and waits for it to exit cleanly."""
+    global active_pipeline_task, current_run_id
+    current_run_id += 1
+    state["is_running"] = False
+    state["is_paused"] = False
+    task = active_pipeline_task
+    active_pipeline_task = None
+    if task and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+def start_pipeline_task(dest_entity, status_msg):
+    """Launches a new queue pipeline task tagged with a unique run_id."""
+    global active_pipeline_task, current_run_id
+    current_run_id += 1
+    run_id = current_run_id
+    task = asyncio.create_task(run_queue_pipeline(dest_entity, status_msg, run_id=run_id))
+    active_pipeline_task = task
+    return task
 
 # --- PERSISTENCE & TELEGRAM "BRAIN STORAGE" ---
 
@@ -100,7 +149,36 @@ def get_serializable_state():
         "queue": state.get("queue", []),
         "active_task": state.get("active_task"),
         "last_sent_ids": state.get("last_sent_ids", [])[-500:],
-        "total_sent_count": len(state.get("last_sent_ids", [])),
+        "total_sent_count": state.get("total_sent_count", len(state.get("last_sent_ids", []))),
+        "last_updated": state.get("last_updated"),
+        "delete_header_on_finish": state.get("delete_header_on_finish", True),
+        "pin_text_mode": state.get("pin_text_mode", "none"),
+        "pinned_ids": state.get("pinned_ids", []),
+        "remove_thumbnail": state.get("remove_thumbnail", False),
+        "filter_words": state.get("filter_words", [])
+    }
+
+def get_brain_payload():
+    """
+    Compact payload for Telegram Saved Messages Brain Storage.
+    Omits last_sent_ids and duplicate active_task to stay well under Telegram's 4096-char limit.
+    Only keeps remaining queue items from queue_index onwards.
+    """
+    full_queue = state.get("queue", []) or []
+    q_idx = state.get("queue_index", 0)
+    is_running = bool(state.get("is_running"))
+    remaining_queue = full_queue[q_idx:] if (is_running and q_idx < len(full_queue)) else []
+    return {
+        "dest_link": state.get("dest_link"),
+        "send_as_link": state.get("send_as_link"),
+        "control_chat": state.get("control_chat"),
+        "is_running": is_running and bool(remaining_queue),
+        "is_paused": state.get("is_paused", False),
+        "current_status": state.get("current_status", "Idle"),
+        "queue_index": 0,
+        "queue": remaining_queue,
+        "total_sent_count": state.get("total_sent_count", len(state.get("last_sent_ids", []))),
+        "last_updated": state.get("last_updated") or now_iso(),
         "delete_header_on_finish": state.get("delete_header_on_finish", True),
         "pin_text_mode": state.get("pin_text_mode", "none"),
         "pinned_ids": state.get("pinned_ids", []),
@@ -110,12 +188,16 @@ def get_serializable_state():
 
 def save_local_config():
     try:
-        with open(CONFIG_FILE, 'w') as f:
+        state["last_updated"] = now_iso()
+        tmp_file = CONFIG_FILE + ".tmp"
+        with open(tmp_file, 'w') as f:
             json.dump(get_serializable_state(), f, indent=2)
+        os.replace(tmp_file, CONFIG_FILE)
     except Exception as e:
         logger.error(f"Error saving local config: {e}")
 
 def load_local_config():
+    global _has_local_config
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, 'r') as f:
@@ -127,7 +209,12 @@ def load_local_config():
                 state["queue"] = data.get("queue", [])
                 state["queue_index"] = data.get("queue_index", 0)
                 state["active_task"] = data.get("active_task")
-                state["last_sent_ids"] = data.get("last_sent_ids", [])
+                state["is_running"] = bool(data.get("is_running", False))
+                state["is_paused"] = bool(data.get("is_paused", False))
+                state["current_status"] = data.get("current_status", "Idle")
+                state["last_sent_ids"] = data.get("last_sent_ids", [])[-500:]
+                state["total_sent_count"] = data.get("total_sent_count", len(state["last_sent_ids"]))
+                state["last_updated"] = data.get("last_updated")
                 if "delete_header_on_finish" in data:
                     state["delete_header_on_finish"] = data["delete_header_on_finish"]
                 if "pin_text_mode" in data:
@@ -138,77 +225,162 @@ def load_local_config():
                     state["remove_thumbnail"] = data["remove_thumbnail"]
                 if "filter_words" in data:
                     state["filter_words"] = data["filter_words"]
+                _has_local_config = True
                 logger.info("Local config loaded successfully.")
         except Exception as e:
             logger.error(f"Error loading local config: {e}")
 
-async def sync_brain_storage():
-    """Syncs state to a pinned message in Telegram Saved Messages ('me')."""
+async def _find_latest_brain_msg():
+    """Finds the most recent Brain Storage message in Saved Messages reliably."""
     try:
-        brain_msg = None
-        async for msg in client.iter_messages('me', limit=50):
+        async for msg in client.iter_messages('me', search=BRAIN_TAG, limit=10):
             if msg.text and BRAIN_TAG in msg.text:
-                brain_msg = msg
-                break
-
-        task_info = state.get("active_task") or {}
-        q_len = len(state.get("queue", []))
-        q_idx = state.get("queue_index", 0) + 1 if q_len > 0 else 0
-
-        summary = (
-            f"🧠 **Telegram Cloner Brain Storage** {BRAIN_TAG}\n\n"
-            f"📍 **Status:** `{state.get('current_status', 'Idle')}`\n"
-            f"🎯 **Destination:** `{state.get('dest_link') or 'Not set'}`\n"
-            f"👤 **Send As:** `{state.get('send_as_link') or 'Default (Anonymous if enabled)'}`\n"
-            f"📋 **Queue Progress:** `{q_idx}/{q_len}`\n"
-            f"📦 **Active Task:** `{task_info.get('title') or 'None'}`\n"
-            f"📊 **Messages Sent:** `{len(state.get('last_sent_ids', []))}`\n"
-            f"🕒 **Last Synced:** `{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}`\n\n"
-            f"```json\n"
-            f"{json.dumps(get_serializable_state(), indent=2)}\n"
-            f"```"
-        )
-
-        if brain_msg:
-            await brain_msg.edit(summary)
-        else:
-            new_msg = await client.send_message('me', summary)
-            try:
-                await client.pin_message('me', new_msg.id, notify=False)
-            except Exception:
-                pass
+                return msg
     except Exception as e:
-        logger.error(f"Failed to sync brain storage: {e}")
+        logger.debug(f"Brain search fallback triggered: {e}")
+    async for msg in client.iter_messages('me', limit=100):
+        if msg.text and BRAIN_TAG in msg.text:
+            return msg
+    return None
+
+async def sync_brain_storage():
+    """Syncs compact state to Telegram Saved Messages ('me'), serialized via lock."""
+    async with _brain_sync_lock:
+        try:
+            brain_msg = await _find_latest_brain_msg()
+
+            task_info = state.get("active_task") or {}
+            q_len = len(state.get("queue", []))
+            q_idx = state.get("queue_index", 0) + 1 if q_len > 0 else 0
+            total_sent = state.get("total_sent_count", len(state.get("last_sent_ids", [])))
+
+            payload = get_brain_payload()
+            compact_json = json.dumps(payload, separators=(',', ':'))
+
+            header = (
+                f"🧠 **Telegram Cloner Brain Storage** {BRAIN_TAG}\n\n"
+                f"📍 **Status:** `{state.get('current_status', 'Idle')}`\n"
+                f"🎯 **Destination:** `{state.get('dest_link') or 'Not set'}`\n"
+                f"👤 **Send As:** `{state.get('send_as_link') or 'Default (Anonymous if enabled)'}`\n"
+                f"📋 **Queue Progress:** `{q_idx}/{q_len}`\n"
+                f"📦 **Active Task:** `{task_info.get('title') or 'None'}`\n"
+                f"📊 **Messages Sent:** `{total_sent}`\n"
+                f"🕒 **Last Synced:** `{payload['last_updated']}`\n\n"
+            )
+            summary = f"{header}```json\n{compact_json}\n```"
+
+            # Guard against Telegram's 4096-character limit (e.g. huge multi-topic queues)
+            if len(summary) <= TELEGRAM_MAX_MSG_LEN:
+                if brain_msg and not getattr(brain_msg, 'media', None):
+                    await brain_msg.edit(summary)
+                else:
+                    new_msg = await client.send_message('me', summary)
+                    try:
+                        await client.pin_message('me', new_msg.id, notify=False)
+                    except Exception:
+                        pass
+            else:
+                file_bytes = io.BytesIO(compact_json.encode('utf-8'))
+                file_bytes.name = BRAIN_FILE_NAME
+                caption = header + "📎 *(Full state attached as JSON file — exceeded message size limit)*"
+                if brain_msg and getattr(brain_msg, 'media', None):
+                    await brain_msg.edit(text=caption, file=file_bytes)
+                else:
+                    new_msg = await client.send_file('me', file=file_bytes, caption=caption)
+                    try:
+                        await client.pin_message('me', new_msg.id, notify=False)
+                    except Exception:
+                        pass
+        except errors.MessageNotModifiedError:
+            pass
+        except Exception as e:
+            logger.error(f"Failed to sync brain storage: {e}")
 
 async def load_brain_storage():
-    """Reads Saved Messages on startup to recover state if cloud storage wiped."""
+    """
+    Reads Saved Messages on startup to recover state when local config is missing
+    or strictly older than the saved Brain Storage snapshot.
+    """
     try:
-        async for msg in client.iter_messages('me', limit=50):
-            if msg.text and BRAIN_TAG in msg.text:
-                json_match = re.search(r'```json\s*(\{.*?\})\s*```', msg.text, re.DOTALL)
-                if json_match:
-                    recovered = json.loads(json_match.group(1))
-                    if not state.get("dest_link") and recovered.get("dest_link"):
-                        state["dest_link"] = recovered.get("dest_link")
-                    if not state.get("send_as_link") and recovered.get("send_as_link"):
-                        state["send_as_link"] = recovered.get("send_as_link")
-                    if not state.get("queue") and recovered.get("queue"):
-                        state["queue"] = recovered.get("queue", [])
-                        state["queue_index"] = recovered.get("queue_index", 0)
-                    if not state.get("last_sent_ids") and recovered.get("last_sent_ids"):
-                        state["last_sent_ids"] = recovered.get("last_sent_ids", [])
-                    if recovered.get("is_running") is not None:
-                        state["is_running"] = recovered.get("is_running")
-                    if recovered.get("active_task"):
-                        state["active_task"] = recovered.get("active_task")
-                    if "remove_thumbnail" in recovered:
-                        state["remove_thumbnail"] = recovered.get("remove_thumbnail", False)
-                    if "filter_words" in recovered:
-                        state["filter_words"] = recovered.get("filter_words", [])
-                    if "control_chat" in recovered and not state.get("control_chat"):
-                        state["control_chat"] = recovered.get("control_chat")
-                    logger.info("Successfully recovered state from Saved Messages brain storage.")
-                break
+        brain_msg = await _find_latest_brain_msg()
+        if not brain_msg:
+            return
+
+        recovered = None
+        if brain_msg.text:
+            json_match = re.search(r'```json\s*(\{.*?\})\s*```', brain_msg.text, re.DOTALL)
+            if json_match:
+                recovered = json.loads(json_match.group(1))
+        if recovered is None and getattr(brain_msg, 'document', None):
+            raw_bytes = await client.download_media(brain_msg, file=bytes)
+            if raw_bytes:
+                recovered = json.loads(raw_bytes.decode('utf-8'))
+
+        if not isinstance(recovered, dict):
+            return
+
+        local_ts = _parse_iso(state.get("last_updated"))
+        remote_ts = _parse_iso(recovered.get("last_updated"))
+
+        use_remote_runtime = False
+        if not _has_local_config:
+            use_remote_runtime = True
+        elif remote_ts and (not local_ts or remote_ts > local_ts):
+            use_remote_runtime = True
+
+        if not state.get("dest_link") and recovered.get("dest_link"):
+            state["dest_link"] = recovered.get("dest_link")
+        if not state.get("send_as_link") and recovered.get("send_as_link"):
+            state["send_as_link"] = recovered.get("send_as_link")
+        if "control_chat" in recovered and not state.get("control_chat"):
+            state["control_chat"] = recovered.get("control_chat")
+
+        if use_remote_runtime:
+            rec_queue = recovered.get("queue") or []
+            rec_idx = int(recovered.get("queue_index", 0) or 0)
+            rec_running = bool(recovered.get("is_running", False))
+
+            if rec_running and rec_queue and rec_idx < len(rec_queue):
+                state["queue"] = rec_queue
+                state["queue_index"] = rec_idx
+                state["is_running"] = True
+                state["is_paused"] = bool(recovered.get("is_paused", False))
+                state["active_task"] = rec_queue[rec_idx]
+            else:
+                state["queue"] = []
+                state["queue_index"] = 0
+                state["is_running"] = False
+                state["is_paused"] = False
+                state["active_task"] = None
+
+            if recovered.get("dest_link"):
+                state["dest_link"] = recovered.get("dest_link")
+            if recovered.get("send_as_link") is not None:
+                state["send_as_link"] = recovered.get("send_as_link")
+            if recovered.get("current_status"):
+                state["current_status"] = recovered.get("current_status")
+            if "delete_header_on_finish" in recovered:
+                state["delete_header_on_finish"] = recovered["delete_header_on_finish"]
+            if "pin_text_mode" in recovered:
+                state["pin_text_mode"] = recovered["pin_text_mode"]
+            if "pinned_ids" in recovered:
+                state["pinned_ids"] = recovered["pinned_ids"]
+            if "remove_thumbnail" in recovered:
+                state["remove_thumbnail"] = recovered.get("remove_thumbnail", False)
+            if "filter_words" in recovered:
+                state["filter_words"] = recovered.get("filter_words", [])
+            if recovered.get("last_updated"):
+                state["last_updated"] = recovered.get("last_updated")
+            if "total_sent_count" in recovered:
+                state["total_sent_count"] = max(
+                    state.get("total_sent_count", 0),
+                    int(recovered.get("total_sent_count", 0) or 0)
+                )
+            if not state.get("last_sent_ids") and recovered.get("last_sent_ids"):
+                state["last_sent_ids"] = recovered.get("last_sent_ids", [])[-500:]
+            logger.info("Recovered state from Saved Messages brain storage (newer or no local config).")
+        else:
+            logger.info("Local config is newer than Saved Messages brain storage; keeping local state.")
     except Exception as e:
         logger.warning(f"Could not load brain storage from Saved Messages: {e}")
 
@@ -686,12 +858,15 @@ async def is_forward_restricted(chat_entity):
         logger.error(f"Error checking chat restriction: {e}")
         return False
 
-async def wait_until_unlocked(chat_entity, status_msg=None):
+async def wait_until_unlocked(chat_entity, status_msg=None, is_active_fn=None):
     """
     Checks forward status every 5 minutes.
     Pauses while locked; resumes immediately when unlocked.
     """
+    active_check = is_active_fn or (lambda: bool(state.get("is_running")))
     while True:
+        if not active_check():
+            return False
         restricted = await is_forward_restricted(chat_entity)
         if not restricted:
             return True
@@ -712,7 +887,7 @@ async def wait_until_unlocked(chat_entity, status_msg=None):
                 pass
 
         for _ in range(int(FORWARD_CHECK_INTERVAL // 5)):
-            if not state.get("is_running") or state.get("is_paused"):
+            if not active_check() or state.get("is_paused"):
                 return False
             await asyncio.sleep(5)
 
@@ -790,7 +965,7 @@ async def forward_batch_clean(dest_entity, src_entity, batch_ids, dest_topic_id=
                 await asyncio.sleep(10)
     return None
 
-async def forward_or_copy_cleaned(dest_entity, src_entity, batch_ids, dest_topic_id=None, send_as_entity=None, remove_thumb=False, filter_words=None):
+async def forward_or_copy_cleaned(dest_entity, src_entity, batch_ids, dest_topic_id=None, send_as_entity=None, remove_thumb=False, filter_words=None, is_active_fn=None):
     """
     Forwards/copies messages by re-using cloud media pointers directly on Telegram's servers.
     - Removes blacklisted words/sentences from text and captions.
@@ -798,6 +973,7 @@ async def forward_or_copy_cleaned(dest_entity, src_entity, batch_ids, dest_topic
     - ZERO bytes of video/media files are downloaded or uploaded.
     """
     filter_words = filter_words or []
+    active_check = is_active_fn or (lambda: bool(state.get("is_running")))
     sent_ids = []
 
     thumb_file = get_or_create_blank_thumb() if remove_thumb else None
@@ -818,6 +994,9 @@ async def forward_or_copy_cleaned(dest_entity, src_entity, batch_ids, dest_topic
         send_kwargs["send_as"] = send_as_entity
 
     for m in msgs:
+        if not active_check():
+            logger.info("Cleaned copy aborted because run was stopped/cancelled.")
+            break
         if not m or getattr(m, '_empty', False) or getattr(m, 'action', None):
             continue
 
@@ -1140,9 +1319,11 @@ async def fromto_handler(event):
             "end_id": end_id,
             "is_range": True,
             "mode": mode,
+            "dest_link": state["dest_link"],
             "target_topic_id": dest_topic_id
         }
 
+        await cancel_active_pipeline()
         state["queue"] = [task]
         state["queue_index"] = 0
         state["is_running"] = True
@@ -1158,7 +1339,7 @@ async def fromto_handler(event):
             f"🎯 Destination: `{state['dest_link']}` ({dest_topic_desc})\n\n"
             f"▶️ Starting pipeline..."
         )
-        asyncio.create_task(run_queue_pipeline(dest_entity, status_msg))
+        start_pipeline_task(dest_entity, status_msg)
 
     else:
         # Different chats -> link1 is source, link2 is destination!
@@ -1200,9 +1381,11 @@ async def fromto_handler(event):
             "end_id": e1,
             "is_range": r1,
             "mode": mode,
+            "dest_link": link2,
             "target_topic_id": dest_topic_id
         }
 
+        await cancel_active_pipeline()
         state["queue"] = [task]
         state["queue_index"] = 0
         state["is_running"] = True
@@ -1218,7 +1401,7 @@ async def fromto_handler(event):
             f"🔗 `{link1}` ➔ `{link2}`\n\n"
             f"▶️ Starting batch clone pipeline..."
         )
-        asyncio.create_task(run_queue_pipeline(dest_entity, status_msg))
+        start_pipeline_task(dest_entity, status_msg)
 
 @client.on(events.NewMessage(pattern=r'^/setsendas(?:\s+(.+))?$', outgoing=True))
 @require_control_chat
@@ -1285,7 +1468,7 @@ async def status_handler(event):
             f"• **Current Task:** *\"{task.get('title')}\"*{target_info}\n"
             f"• **Mode:** `{task.get('mode')}`\n"
             f"• **Processed Batches:** `{task.get('batches_done', 0)}`\n"
-            f"• **Messages Transferred:** `{len(state.get('last_sent_ids', []))}`\n"
+            f"• **Messages Transferred:** `{state.get('total_sent_count', len(state.get('last_sent_ids', [])))}`\n"
             f"• **Batches Until Breather:** `{max(0, state.get('next_breather_threshold', 0) - state.get('batches_since_breather', 0))}`\n"
         )
     else:
@@ -1320,11 +1503,10 @@ async def resume_handler(event):
 @client.on(events.NewMessage(pattern=r'^/stop$', outgoing=True))
 @require_control_chat
 async def stop_handler(event):
-    if not state.get("is_running") and not state.get("queue"):
+    if not state.get("is_running") and not state.get("queue") and not (active_pipeline_task and not active_pipeline_task.done()):
         await event.reply("⚠️ No task or queue is active.")
         return
-    state["is_running"] = False
-    state["is_paused"] = False
+    await cancel_active_pipeline()
     state["current_status"] = "Stopped by user"
     state["queue"] = []
     state["queue_index"] = 0
@@ -1359,6 +1541,7 @@ async def purge_handler(event):
             logger.error(f"Purge chunk error: {e}")
 
     state["last_sent_ids"] = []
+    state["total_sent_count"] = max(0, state.get("total_sent_count", 0) - deleted)
     save_local_config()
     await sync_brain_storage()
     await prog.edit(f"✅ **Purge Completed!** Deleted {deleted} messages from destination.")
@@ -1640,6 +1823,7 @@ async def clone_handler(event):
                     "end_id": end_val,
                     "is_range": True,
                     "mode": mode,
+                    "dest_link": state["dest_link"],
                     "target_topic_id": dest_topic_id,
                     "remove_thumbnail": state.get("remove_thumbnail", False),
                     "filter_words": list(state.get("filter_words", []))
@@ -1679,6 +1863,7 @@ async def clone_handler(event):
                                 "end_id": None,
                                 "is_range": False,
                                 "mode": mode,
+                                "dest_link": state["dest_link"],
                                 "target_topic_id": dest_topic_id,
                                 "remove_thumbnail": state.get("remove_thumbnail", False),
                                 "filter_words": list(state.get("filter_words", []))
@@ -1710,6 +1895,7 @@ async def clone_handler(event):
                 "end_id": end_id,
                 "is_range": is_range,
                 "mode": mode,
+                "dest_link": state["dest_link"],
                 "target_topic_id": dest_topic_id,
                 "remove_thumbnail": state.get("remove_thumbnail", False),
                 "filter_words": list(state.get("filter_words", []))
@@ -1719,6 +1905,7 @@ async def clone_handler(event):
         await status_msg.edit("❌ No viable tasks could be compiled from the links provided.")
         return
 
+    await cancel_active_pipeline()
     state["queue"] = new_queue
     state["queue_index"] = 0
     state["is_running"] = True
@@ -1733,18 +1920,38 @@ async def clone_handler(event):
     )
 
     # Launch background queue runner
-    asyncio.create_task(run_queue_pipeline(dest_entity, status_msg))
+    start_pipeline_task(dest_entity, status_msg)
 
-async def run_queue_pipeline(dest_entity, status_msg):
-    """Iterates through all queued tasks sequentially."""
+async def run_queue_pipeline(dest_entity, status_msg, run_id=None):
+    """Iterates through all queued tasks sequentially with per-task destination resolution."""
+    global active_pipeline_task
     send_as_entity = await resolve_send_as_entity()
+    dest_entity_cache = {}
+    default_dest_link = state.get("dest_link")
+    if default_dest_link and dest_entity:
+        d_chat, _, _, _, _, _ = parse_destination_link(default_dest_link)
+        if d_chat:
+            dest_entity_cache[d_chat] = dest_entity
+
+    finished_naturally = False
 
     try:
         while state["queue_index"] < len(state["queue"]):
-            if not state.get("is_running"):
+            if not _is_run_active(run_id):
                 break
 
             task = state["queue"][state["queue_index"]]
+            task_dest_link = task.get("dest_link") or state.get("dest_link")
+            task_dest_entity = dest_entity
+            if task_dest_link:
+                d_chat, _, _, _, _, _ = parse_destination_link(task_dest_link)
+                if d_chat:
+                    if d_chat in dest_entity_cache:
+                        task_dest_entity = dest_entity_cache[d_chat]
+                    else:
+                        task_dest_entity = await client.get_entity(d_chat)
+                        dest_entity_cache[d_chat] = task_dest_entity
+
             state["active_task"] = task
             state["active_task"]["batches_done"] = 0
             state["current_status"] = f"Processing ({state['queue_index']+1}/{len(state['queue'])}) - {task['title']}"
@@ -1752,34 +1959,49 @@ async def run_queue_pipeline(dest_entity, status_msg):
             await sync_brain_storage()
 
             # Execute single task
-            await execute_single_task(dest_entity, task, status_msg, send_as_entity)
+            await execute_single_task(task_dest_entity, task, status_msg, send_as_entity, run_id=run_id)
+
+            if not _is_run_active(run_id):
+                break
 
             state["queue_index"] += 1
             save_local_config()
             await sync_brain_storage()
 
-            if state["queue_index"] < len(state["queue"]) and state.get("is_running"):
+            if state["queue_index"] < len(state["queue"]) and _is_run_active(run_id):
                 logger.info("Task finished. Brief 15s transition pause before next queue item...")
                 await asyncio.sleep(15)
 
-        if state.get("is_running"):
+        if _is_run_active(run_id) and state["queue_index"] >= len(state["queue"]):
+            finished_naturally = True
+            total_items = len(state["queue"])
             state["current_status"] = "Queue Finished"
             await safe_edit_status(
                 status_msg,
                 f"🏆 **Grand Queue Concluded!**\n\n"
-                f"📦 Processed all `{len(state['queue'])}` items successfully.\n"
-                f"📊 Total messages transferred: `{len(state.get('last_sent_ids', []))}`"
+                f"📦 Processed all `{total_items}` items successfully.\n"
+                f"📊 Total messages transferred: `{state.get('total_sent_count', len(state.get('last_sent_ids', [])))}`"
             )
 
+    except asyncio.CancelledError:
+        logger.info("Queue pipeline task cancelled cleanly.")
+        raise
     except Exception as e:
         logger.error(f"Queue pipeline error: {e}", exc_info=True)
-        state["current_status"] = f"Queue Error: {e}"
+        if run_id is None or run_id == current_run_id:
+            state["current_status"] = f"Queue Error: {e}"
     finally:
-        state["is_running"] = False
-        state["is_paused"] = False
-        state["active_task"] = None
-        save_local_config()
-        await sync_brain_storage()
+        if run_id is None or run_id == current_run_id:
+            state["is_running"] = False
+            state["is_paused"] = False
+            state["active_task"] = None
+            if finished_naturally:
+                state["queue"] = []
+                state["queue_index"] = 0
+            if active_pipeline_task is asyncio.current_task():
+                active_pipeline_task = None
+            save_local_config()
+            await sync_brain_storage()
 
 async def collect_task_message_ids(src_entity, task, status_msg=None):
     """
@@ -1941,8 +2163,9 @@ async def collect_task_message_ids(src_entity, task, status_msg=None):
     logger.info(f"Finished collecting: {len(unique_ids)} messages found for '{title}'.")
     return unique_ids
 
-async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
+async def execute_single_task(dest_entity, task, status_msg, send_as_entity, run_id=None):
     """Processes messages for a single topic or channel item."""
+    active_check = lambda: _is_run_active(run_id)
     src_chat = task["src_chat"]
     src_topic_id = task["src_topic_id"]
     topic_title = task["title"]
@@ -1950,7 +2173,8 @@ async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
 
     src_entity = await client.get_entity(src_chat)
 
-    dest_chat, dest_topic_id, _, _, _, dest_has_topic = parse_destination_link(state["dest_link"])
+    task_dest_link = task.get("dest_link") or state["dest_link"]
+    dest_chat, dest_topic_id, _, _, _, dest_has_topic = parse_destination_link(task_dest_link)
     target_topic_id = task.get("target_topic_id") or dest_topic_id
     start_ckpt = task.get("last_src_id") or task.get("start_id") or 0
 
@@ -2042,27 +2266,27 @@ async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
     logger.info(f"Task '{topic_title}': Found {total_task_msgs} messages. Sliced into {total_batches} batches.")
 
     for b_idx, batch_ids in enumerate(batches, start=1):
-        if not state.get("is_running"):
-            break
+        if not active_check():
+            return
 
         # Check restriction
-        unlocked = await wait_until_unlocked(src_entity, status_msg)
+        unlocked = await wait_until_unlocked(src_entity, status_msg, is_active_fn=active_check)
         if not unlocked:
             return
 
         while state.get("is_paused"):
             await safe_edit_status(status_msg, f"⏸️ **Queue Paused.** Holding at *\"{topic_title}\"*.")
             await asyncio.sleep(2)
-            if not state.get("is_running"):
+            if not active_check():
                 return
 
-        if not state.get("is_running"):
+        if not active_check():
             return
 
         is_cleaned_mode = task.get("remove_thumbnail", False) or bool(task.get("filter_words"))
 
         # Announce batch dispatch
-        current_total_sent = len(state.get("last_sent_ids", []))
+        current_total_sent = state.get("total_sent_count", len(state.get("last_sent_ids", [])))
         if is_cleaned_mode:
             clean_info = []
             if task.get("remove_thumbnail"):
@@ -2090,18 +2314,22 @@ async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
                 sent = await forward_or_copy_cleaned(
                     dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity,
                     remove_thumb=task.get("remove_thumbnail", False),
-                    filter_words=task.get("filter_words", [])
+                    filter_words=task.get("filter_words", []),
+                    is_active_fn=active_check
                 )
             else:
                 sent = await forward_batch_clean(dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity)
         except errors.ChatForwardsRestrictedError:
             logger.warning("ChatForwardsRestrictedError caught during batch forward! Waiting 5 min...")
-            await wait_until_unlocked(src_entity, status_msg)
+            unlocked = await wait_until_unlocked(src_entity, status_msg, is_active_fn=active_check)
+            if not unlocked:
+                return
             if is_cleaned_mode:
                 sent = await forward_or_copy_cleaned(
                     dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity,
                     remove_thumb=task.get("remove_thumbnail", False),
-                    filter_words=task.get("filter_words", [])
+                    filter_words=task.get("filter_words", []),
+                    is_active_fn=active_check
                 )
             else:
                 sent = await forward_batch_clean(dest_entity, src_entity, batch_ids, target_topic_id, send_as_entity)
@@ -2109,6 +2337,11 @@ async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
         if sent:
             batch_sent_ids.extend(sent)
             state["last_sent_ids"].extend(sent)
+            state["last_sent_ids"] = state["last_sent_ids"][-500:]
+            state["total_sent_count"] = state.get("total_sent_count", 0) + len(sent)
+            if not active_check():
+                save_local_config()
+                return
             highest_id = max(batch_ids)
             if state.get("active_task"):
                 state["active_task"]["last_src_id"] = highest_id
@@ -2194,16 +2427,21 @@ async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
                 f"☕ **Human Breather Pause ({breather_mins} mins)...**\n\n"
                 f"📚 Active: *\"{topic_title}\"* ({q_idx}/{q_len})\n"
                 f"📦 Completed Batches: `{b_idx}/{total_batches}`\n"
-                f"📊 Total Transferred: `{len(state.get('last_sent_ids', []))}` messages\n"
+                f"📊 Total Transferred: `{state.get('total_sent_count', len(state.get('last_sent_ids', [])))}` messages\n"
                 f"🎯 Target: `{target_desc}`\n"
                 f"🛡️ Mimicking natural human breaks (Zero account risk).\n"
                 f"⏳ Auto-resuming in {int(breather_sleep)}s..."
             )
 
             for _ in range(int(breather_sleep // 5)):
-                if not state.get("is_running") or state.get("is_paused"):
+                if not active_check():
+                    return
+                if state.get("is_paused"):
                     break
                 await asyncio.sleep(5)
+
+            if not active_check():
+                return
 
             state["batches_since_breather"] = 0
             state["next_breather_threshold"] = random.randint(BREATHER_BATCHES_MIN, BREATHER_BATCHES_MAX)
@@ -2218,15 +2456,20 @@ async def execute_single_task(dest_entity, task, status_msg, send_as_entity):
                 f"✅ **Batch #{b_idx}/{total_batches} Delivered!** (`{len(batch_sent_ids)}` messages in 1 API call)\n\n"
                 f"📚 Active: *\"{topic_title}\"* ({q_idx}/{q_len})\n"
                 f"🎯 Target: `{target_desc}`\n"
-                f"📊 Total Transferred: `{len(state.get('last_sent_ids', []))}` messages\n"
+                f"📊 Total Transferred: `{state.get('total_sent_count', len(state.get('last_sent_ids', [])))}` messages\n"
                 f"☕ Breather in: `{state['next_breather_threshold'] - state['batches_since_breather']} batches`\n"
                 f"⏳ Cooldown delay: `{round(batch_delay, 1)}s` before next batch..."
             )
 
             for _ in range(int(batch_delay // 2)):
-                if not state.get("is_running") or state.get("is_paused"):
+                if not active_check():
+                    return
+                if state.get("is_paused"):
                     break
                 await asyncio.sleep(2)
+
+            if not active_check():
+                return
 
 # --- TELEGRAM MINI APP & WEB DASHBOARD HTTP SERVER ---
 
@@ -2263,7 +2506,7 @@ async def handle_api_status(request):
     return web.json_response({
         "is_running": state.get("is_running", False),
         "is_paused": state.get("is_paused", False),
-        "total_sent_count": len(state.get("last_sent_ids", [])),
+        "total_sent_count": state.get("total_sent_count", len(state.get("last_sent_ids", []))),
         "queue_index": state.get("queue_index", 0),
         "queue": q_items,
         "active_task": active_summary,
@@ -2341,14 +2584,6 @@ async def handle_api_clone(request):
         dest_chat_spec = dest_input
         if dest_topic and str(dest_topic) not in dest_input:
             dest_chat_spec = f"{dest_input} {dest_topic}"
-        state["dest_link"] = dest_chat_spec
-        state["delete_header_on_finish"] = clean_header
-        state["pin_text_mode"] = pin_mode
-        state["pinned_ids"] = pinned_ids
-        state["remove_thumbnail"] = remove_thumb
-        state["filter_words"] = filter_words
-        save_local_config()
-        await sync_brain_storage()
 
         dest_chat, d_topic_id, _, _, _, dest_has_topic = parse_destination_link(dest_chat_spec)
         if dest_topic:
@@ -2411,6 +2646,7 @@ async def handle_api_clone(request):
             "end_id": end_id,
             "is_range": is_range,
             "mode": mode,
+            "dest_link": dest_chat_spec,
             "target_topic_id": d_topic_id,
             "clean_header": clean_header,
             "remove_thumbnail": remove_thumb,
@@ -2421,13 +2657,20 @@ async def handle_api_clone(request):
         }
 
         if not state.get("is_running"):
+            await cancel_active_pipeline()
+            state["dest_link"] = dest_chat_spec
+            state["delete_header_on_finish"] = clean_header
+            state["pin_text_mode"] = pin_mode
+            state["pinned_ids"] = pinned_ids
+            state["remove_thumbnail"] = remove_thumb
+            state["filter_words"] = filter_words
             state["queue"] = [new_task]
             state["queue_index"] = 0
             state["is_running"] = True
             state["is_paused"] = False
             save_local_config()
             await sync_brain_storage()
-            asyncio.create_task(run_queue_pipeline(dest_entity, None))
+            start_pipeline_task(dest_entity, None)
         else:
             state["queue"].append(new_task)
             save_local_config()
@@ -2460,8 +2703,7 @@ async def handle_api_resume(request):
 
 async def handle_api_stop(request):
     """Cancels active cloning and wipes the queue."""
-    state["is_running"] = False
-    state["is_paused"] = False
+    await cancel_active_pipeline()
     state["queue"] = []
     state["queue_index"] = 0
     state["active_task"] = None
@@ -2493,6 +2735,7 @@ async def handle_api_purge(request):
             logger.error(f"Purge error: {e}")
 
     state["last_sent_ids"] = []
+    state["total_sent_count"] = max(0, state.get("total_sent_count", 0) - deleted)
     save_local_config()
     await sync_brain_storage()
     return web.json_response({"success": True, "deleted": deleted})
@@ -2618,7 +2861,8 @@ async def main():
         curr_task = state["queue"][q_idx]
         logger.info(f"🔄 Cloud container reboot detected! Inspecting Smart Anchor for Task {q_idx + 1} ('{curr_task.get('title')}')...")
         try:
-            dest_chat, _, _, _, _, _ = parse_destination_link(state["dest_link"])
+            resume_dest_link = curr_task.get("dest_link") or state["dest_link"]
+            dest_chat, _, _, _, _, _ = parse_destination_link(resume_dest_link)
             dest_entity = await client.get_entity(dest_chat)
 
             # Perform Smart Anchor check to prevent duplicate forwards if container crashed mid-batch
@@ -2635,7 +2879,7 @@ async def main():
                 f"📍 Smart Anchor Start ID: `{resumed_start_id}`\n"
                 f"🛡️ Zero duplicates guaranteed."
             )
-            asyncio.create_task(run_queue_pipeline(dest_entity, status_msg))
+            start_pipeline_task(dest_entity, status_msg)
         except Exception as e:
             logger.error(f"Error auto-resuming queue pipeline after reboot: {e}")
 

@@ -603,6 +603,21 @@ def get_webapp_html():
     let analyzedData = null;
     let selectedTextIds = new Set();
 
+    function resetAnalysisState() {
+      analyzedData = null;
+      selectedTextIds.clear();
+      const box = document.getElementById('analysis-box');
+      if (box) box.style.display = 'none';
+      const list = document.getElementById('text-items-list');
+      if (list) list.innerHTML = '';
+      setPinMode('none');
+    }
+
+    ['src-input', 'src-topic', 'src-range'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('input', resetAnalysisState);
+    });
+
     async function fetchStatus() {
       try {
         const res = await fetch('/api/status');
